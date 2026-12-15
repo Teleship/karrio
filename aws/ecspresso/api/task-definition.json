@@ -48,6 +48,10 @@
           "value": "{{ tfstate `output.karrio_dashboard_url` }},{{ tfstate `output.karrio_api_url` }}"
         },
         {
+          "name": "DASHBOARD_URL",
+          "value": "{{ tfstate `output.karrio_dashboard_url` }}"
+        },
+        {
           "name": "DEBUG",
           "value": "false"
         },
