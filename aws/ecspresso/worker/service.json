@@ -8,14 +8,13 @@
     "type": "ECS"
   },
   "deploymentConfiguration": {
-    "maximumPercent": 200,
-    "minimumHealthyPercent": 100,
+    "maximumPercent": 100,
+    "minimumHealthyPercent": 0,
     "deploymentCircuitBreaker": {
       "enable": true,
       "rollback": true
     }
   },
-  "healthCheckGracePeriodSeconds": 60,
   "networkConfiguration": {
     "awsvpcConfiguration": {
       "subnets": [

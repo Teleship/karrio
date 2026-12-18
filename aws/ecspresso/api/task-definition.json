@@ -61,7 +61,7 @@
         },
         {
           "name": "DETACHED_WORKER",
-          "value": "false"
+          "value": "true"
         },
         {
           "name": "KARRIO_HTTP_PORT",
@@ -80,16 +80,20 @@
           "value": "INFO"
         },
         {
+          "name": "REDIS_URL",
+          "value": "rediss://{{ tfstate `output.redis_endpoint_address` }}:6379/1"
+        },
+        {
+          "name": "TOKEN_AUTH_CACHE_TTL",
+          "value": "0"
+        },
+        {
           "name": "TRACKING_PULSE",
           "value": "10800"
         },
         {
           "name": "USE_HTTPS",
           "value": "true"
-        },
-        {
-          "name": "WORKER_COUNT",
-          "value": "4"
         }
       ],
       "secrets": [
