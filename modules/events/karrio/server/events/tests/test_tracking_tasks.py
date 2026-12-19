@@ -2,13 +2,30 @@ import json
 import datetime
 from time import sleep
 from unittest.mock import patch, ANY
+from django.test import SimpleTestCase
 from django.urls import reverse
 from rest_framework import status
 from karrio.core.models import TrackingDetails, TrackingEvent
 from karrio.server.core.tests import APITestCase
 from karrio.server.core.utils import create_carrier_snapshot
 from karrio.server.manager import models
+from karrio.server.events.task_definitions import base
 from karrio.server.events.task_definitions.base import tracking
+
+
+class TestTrackingSchedule(SimpleTestCase):
+    def test_periodic_task_respects_intervals_longer_than_an_hour(self):
+        start = datetime.datetime(2026, 12, 19, tzinfo=datetime.UTC)
+        task = base.background_trackers_update.task_class()
+        for minutes in (90, 120, 180):
+            with self.subTest(minutes=minutes), patch.object(
+                base, "TRACKING_INTERVAL_MINUTES", minutes
+            ):
+                due = [
+                    i for i in range(1440)
+                    if task.validate_datetime(start + datetime.timedelta(minutes=i))
+                ]
+                self.assertEqual(due, list(range(0, 1440, minutes)))
 
 
 class TestTrackersBackgroundUpdate(APITestCase):

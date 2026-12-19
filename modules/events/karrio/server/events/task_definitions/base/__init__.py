@@ -12,16 +12,16 @@ This module registers Huey tasks that the worker process consumes:
         process_carrier_tracking_batch — fetches + saves tracking for one carrier
         notify_webhooks               — delivers webhook notifications
 
-The dispatcher pattern (`background_trackers_update` → `process_carrier_tracking_batch`)
-ensures O(n) wall-clock for tracking updates regardless of carrier count.  A Huey
-task lock prevents duplicate dispatcher runs when overdue periodic tasks queue up
-at worker startup.
+The dispatcher groups trackers by connection and owner. When Huey uses
+Redis, leases prevent concurrent scheduled runs for the same group.
 """
 
+import calendar
 import logging
+import math
 from django.conf import settings
 from huey import crontab
-from huey.contrib.djhuey import db_task, db_periodic_task, HUEY as huey_instance
+from huey.contrib.djhuey import db_task, db_periodic_task
 from huey.exceptions import TaskLockedException
 
 import karrio.server.core.utils as utils
@@ -30,12 +30,8 @@ from karrio.server.core.telemetry import with_task_telemetry
 logger = logging.getLogger(__name__)
 
 DATA_ARCHIVING_SCHEDULE = int(getattr(settings, "DATA_ARCHIVING_SCHEDULE", 168))
-DEFAULT_TRACKERS_UPDATE_INTERVAL = max(
-    1,
-    min(
-        59,
-        int(getattr(settings, "DEFAULT_TRACKERS_UPDATE_INTERVAL", 7200) / 60),
-    ),
+TRACKING_INTERVAL_MINUTES = max(
+    1, math.ceil(getattr(settings, "DEFAULT_TRACKERS_UPDATE_INTERVAL", 7200) / 60)
 )
 
 
@@ -44,16 +40,22 @@ DEFAULT_TRACKERS_UPDATE_INTERVAL = max(
 # ─────────────────────────────────────────────────────────────────
 
 
-@db_periodic_task(crontab(minute=f"*/{DEFAULT_TRACKERS_UPDATE_INTERVAL}"))
+def _tracking_due(timestamp):
+    """Use elapsed UTC minutes so intervals can span hour and day boundaries."""
+    minutes = calendar.timegm(timestamp.utctimetuple()) // 60
+    return minutes % TRACKING_INTERVAL_MINUTES == 0
+
+
+@db_periodic_task(_tracking_due)
 @with_task_telemetry("background_trackers_update")
 def background_trackers_update():
     from karrio.server.events.task_definitions.base import tracking
 
     try:
-        with huey_instance.lock_task("background_trackers_update"):
+        with tracking.tracking_lock():
             @utils.run_on_all_tenants
             def _run(**kwargs):
-                tracking.update_trackers(schema=kwargs.get("schema"))
+                tracking.update_trackers(schema=kwargs.get("schema"), scheduled=True)
 
             _run()
     except TaskLockedException:
