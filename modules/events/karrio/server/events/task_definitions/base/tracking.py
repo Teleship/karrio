@@ -27,7 +27,6 @@ from django.utils import timezone
 from huey.contrib.djhuey import HUEY
 from huey.exceptions import TaskLockedException
 from huey.storage import RedisStorage
-from redis.exceptions import LockNotOwnedError
 
 import karrio.sdk as karrio
 import karrio.lib as lib
@@ -68,14 +67,26 @@ def tracking_lock(group=None):
             yield None
         return
 
+    from redis.exceptions import LockNotOwnedError
+
     name = json.dumps(group) if group is not None else "dispatcher"
     lock = HUEY.storage.conn.lock(
         f"{HUEY.name}.tracking.{name}", timeout=TRACKING_LOCK_SECONDS, blocking=False
     )
     if not lock.acquire():
         raise TaskLockedException(name)
+
+    def renew():
+        try:
+            lock.reacquire()
+        except LockNotOwnedError:
+            # The previous batch outlived the lease. Resume only if no
+            # other worker has taken over the group.
+            if not lock.acquire():
+                raise TaskLockedException(name) from None
+
     try:
-        yield lock.reacquire
+        yield renew
     finally:
         # A slow or stalled batch may have outlived the lease. Redis checks
         # the ownership token before releasing or renewing it.
@@ -118,6 +129,12 @@ def update_trackers(
     scheduled: bool = False,
 ):
     """Group stale trackers by carrier connection and owner and enqueue one sub-task per group."""
+    # A previous sweep writes changes after its start time. Requiring a full
+    # interval here would skip those trackers at the next scheduled sweep.
+    # Keep a half-interval guard against polling recently updated trackers.
+    if scheduled:
+        delta = delta / 2
+
     max_active_days = _get_max_active_days()
     max_age_cutoff = timezone.now() - datetime.timedelta(days=max_active_days)
 
@@ -192,9 +209,10 @@ def process_carrier_trackers(
             with guard as renew:
                 _process_connection_group(key, ids, renew)
         except TaskLockedException:
-            logger.info("Skipping overlapping scheduled tracking group")
-        except LockNotOwnedError:
-            logger.warning("Stopping scheduled tracking group after losing Redis lock")
+            logger.warning(
+                f"Skipping overlapping scheduled tracking group "
+                f"schema={schema!r} carrier_id={key[0]!r} trackers={len(ids)}"
+            )
 
 
 def _worker_rss():
@@ -327,9 +345,12 @@ def _process_batch(
                 tracking_numbers=tracking_numbers, options=options
             )
         )
-        response = request.from_(gateway).parse()
+        try:
+            response = request.from_(gateway).parse()
+        finally:
+            # Carrier errors and malformed responses also have useful traces.
+            _save_tracing(gateway, batch)
 
-        _save_tracing(gateway, batch)
         _save_results(response, batch)
 
         logger.info(
@@ -404,7 +425,14 @@ def _save_results(response, batch: typing.List[models.Tracking]):
         for tracker, changes in changed_trackers:
             try:
                 tracker.save(update_fields=changes)
-                serializers.update_shipment_tracker(tracker)
+                if tracker.shipment_id:
+                    # A rolled-back bulk update can leave the in-memory status
+                    # ahead of the database. Reload once for the individual
+                    # save, whose webhook serialises the entire shipment.
+                    tracker.shipment = models.Shipment.all_objects.select_related(
+                        "created_by"
+                    ).get(pk=tracker.shipment_id)
+                    serializers.update_shipment_tracker(tracker)
             except Exception as inner_e:
                 logger.exception(
                     "Fallback save failed",

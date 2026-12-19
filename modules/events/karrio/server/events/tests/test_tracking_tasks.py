@@ -17,7 +17,7 @@ class TestTrackingSchedule(SimpleTestCase):
     def test_periodic_task_respects_intervals_longer_than_an_hour(self):
         start = datetime.datetime(2026, 12, 19, tzinfo=datetime.UTC)
         task = base.background_trackers_update.task_class()
-        for minutes in (90, 180):
+        for minutes in (90, 120, 180):
             with self.subTest(minutes=minutes), patch.object(
                 base, "TRACKING_INTERVAL_MINUTES", minutes
             ):
