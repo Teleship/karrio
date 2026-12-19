@@ -14,14 +14,20 @@ carrier.  Each sub-task (`process_carrier_trackers`) fetches tracking info
 in batches of 10 with a flat inter-batch delay — O(n) total wall-clock.
 """
 
-import time
-import typing
 import datetime
 import functools
-from itertools import groupby
+import json
+import time
+import typing
+from contextlib import contextmanager, nullcontext, suppress
 
+import psutil
 from django.conf import settings
 from django.utils import timezone
+from huey.contrib.djhuey import HUEY
+from huey.exceptions import TaskLockedException
+from huey.storage import RedisStorage
+from redis.exceptions import LockNotOwnedError
 
 import karrio.sdk as karrio
 import karrio.lib as lib
@@ -39,6 +45,7 @@ DEFAULT_TRACKERS_UPDATE_INTERVAL = getattr(
     settings, "DEFAULT_TRACKERS_UPDATE_INTERVAL", 7200
 )
 TRACKER_BATCH_SIZE = 10
+TRACKING_LOCK_SECONDS = 15 * 60
 TRACKER_BATCH_DELAY = int(getattr(settings, "TRACKER_BATCH_DELAY", 3))
 TRACKER_MAX_ACTIVE_DAYS = int(getattr(settings, "TRACKER_MAX_ACTIVE_DAYS", 90))
 
@@ -46,6 +53,34 @@ TRACKER_MAX_ACTIVE_DAYS = int(getattr(settings, "TRACKER_MAX_ACTIVE_DAYS", 90))
 # ─────────────────────────────────────────────────────────────────
 # Dispatcher
 # ─────────────────────────────────────────────────────────────────
+
+
+@contextmanager
+def tracking_lock(group=None):
+    """Use a renewable lease on the shared queue so a killed worker cannot block polling."""
+    if not isinstance(HUEY.storage, RedisStorage):
+        # Preserve the local dispatch lock without registering unbounded group
+        # names in Huey's in-process lock registry.
+        if group is None:
+            with HUEY.lock_task("background_trackers_update"):
+                yield None
+        else:
+            yield None
+        return
+
+    name = json.dumps(group) if group is not None else "dispatcher"
+    lock = HUEY.storage.conn.lock(
+        f"{HUEY.name}.tracking.{name}", timeout=TRACKING_LOCK_SECONDS, blocking=False
+    )
+    if not lock.acquire():
+        raise TaskLockedException(name)
+    try:
+        yield lock.reacquire
+    finally:
+        # A slow or stalled batch may have outlived the lease. Redis checks
+        # the ownership token before releasing or renewing it.
+        with suppress(LockNotOwnedError):
+            lock.release()
 
 
 def _get_max_active_days() -> int:
@@ -80,6 +115,7 @@ def update_trackers(
     ),
     tracker_ids: typing.Optional[typing.List[str]] = None,
     schema: str = None,
+    scheduled: bool = False,
 ):
     """Group stale trackers by carrier connection and owner and enqueue one sub-task per group."""
     max_active_days = _get_max_active_days()
@@ -112,22 +148,12 @@ def update_trackers(
             created_at__gt=max_age_cutoff,
         )
     )
-    active_tracker_data = list(qs.values_list("id", "carrier", "created_by_id"))
-
-    if not active_tracker_data:
+    groups = _group_tracker_ids(qs)
+    if not groups:
         logger.info("No active trackers found needing update")
         return
 
-    sorted_data = sorted(
-        active_tracker_data, key=lambda item: _group_key(item[1], item[2])
-    )
-    carrier_groups = 0
-
-    for group_key, group in groupby(
-        sorted_data, key=lambda item: _group_key(item[1], item[2])
-    ):
-        ids_for_carrier = [tid for tid, _, _ in group]
-        carrier_groups += 1
+    for group_key, ids_for_carrier in sorted(groups.items()):
         logger.info(
             "Dispatching carrier tracking batch",
             carrier_id=group_key[0],
@@ -140,12 +166,13 @@ def update_trackers(
         process_carrier_tracking_batch(
             tracker_ids=ids_for_carrier,
             schema=schema,
+            scheduled=scheduled,
         )
 
     logger.info(
         "Tracker update dispatcher complete",
-        total_trackers=len(active_tracker_data),
-        carrier_groups=carrier_groups,
+        total_trackers=sum(map(len, groups.values())),
+        carrier_groups=len(groups),
     )
 
 
@@ -154,57 +181,73 @@ def update_trackers(
 # ─────────────────────────────────────────────────────────────────
 
 
-def process_carrier_trackers(tracker_ids: typing.List[str], **kwargs):
-    """Fetch tracking info for trackers in batches of 10, one connection and owner at a time.
+def process_carrier_trackers(
+    tracker_ids: typing.List[str], schema: str = None, scheduled: bool = False, **kwargs
+):
+    """Recheck group membership for old or mixed tasks before using credentials."""
+    groups = _group_tracker_ids(models.Tracking.objects.filter(id__in=tracker_ids))
+    for key, ids in groups.items():
+        guard = tracking_lock((schema, key)) if scheduled else nullcontext()
+        try:
+            with guard as renew:
+                _process_connection_group(key, ids, renew)
+        except TaskLockedException:
+            logger.info("Skipping overlapping scheduled tracking group")
+        except LockNotOwnedError:
+            logger.warning("Stopping scheduled tracking group after losing Redis lock")
 
-    The ids normally come from one dispatcher group, but a task queued earlier can
-    still carry trackers of several connections or owners: each group resolves its own
-    gateway and is only ever used for its own trackers.
-    """
-    trackers = list(models.Tracking.objects.filter(id__in=tracker_ids))
 
-    if not trackers:
-        logger.info("No trackers found for given IDs", count=len(tracker_ids))
-        return
-
-    for group in _split_by_connection(trackers):
-        _process_connection_group(group)
+def _worker_rss():
+    try:
+        return f"{psutil.Process().memory_info().rss / 2**20:.1f}"
+    except (psutil.Error, OSError):
+        return "unavailable"
 
 
-def _process_connection_group(trackers: typing.List[models.Tracking]):
-    carrier = resolve_carrier(trackers[0].carrier or {}, context=None)
-
-    if not carrier:
-        logger.warning(
-            "Could not resolve carrier for tracking batch",
-            carrier_snapshot=trackers[0].carrier,
-        )
-        return
-
-    gateway: Gateway = carrier.gateway
-    total_batches = (len(trackers) + TRACKER_BATCH_SIZE - 1) // TRACKER_BATCH_SIZE
-
-    logger.info(
-        "Starting carrier tracking batch processing",
-        carrier_id=trackers[0].carrier_id,
-        total_trackers=len(trackers),
-        total_batches=total_batches,
+def _process_connection_group(key, ids: typing.List[str], renew):
+    total_batches = (len(ids) + TRACKER_BATCH_SIZE - 1) // TRACKER_BATCH_SIZE
+    gateway = None
+    # TrackingManager joins the shipment. Only its PK and status are needed
+    # for status propagation, never the label, invoice or other documents.
+    trackers = models.Tracking.objects.only(
+        *(
+            field.name
+            for field in models.Tracking._meta.concrete_fields
+            if field.name != "shipment"
+        ),
+        "shipment__status",
     )
+    summary = f"carrier_id={key[0]!r} trackers={len(ids)} batches={total_batches}"
+    logger.info(f"Starting carrier tracking {summary} rss_mib={_worker_rss()}")
+    try:
+        for offset in range(0, len(ids), TRACKER_BATCH_SIZE):
+            if offset:
+                time.sleep(TRACKER_BATCH_DELAY)
+                if renew:
+                    renew()
 
-    for i in range(0, len(trackers), TRACKER_BATCH_SIZE):
-        batch = trackers[i : i + TRACKER_BATCH_SIZE]
-        batch_num = (i // TRACKER_BATCH_SIZE) + 1
+            # Recheck the owner and connection in case they changed between
+            # the ID scan and this batch. The next sweep picks up moved rows.
+            batch_ids = ids[offset : offset + TRACKER_BATCH_SIZE]
+            batch = [
+                tracker
+                for tracker in trackers.filter(id__in=batch_ids)
+                if _group_key(tracker.carrier, tracker.created_by_id) == key
+            ]
+            if not batch:
+                continue
 
-        _process_batch(gateway, batch, batch_num, total_batches)
+            if gateway is None:
+                carrier = resolve_carrier(batch[0].carrier or {}, context=None)
+                if not carrier:
+                    logger.warning("Could not resolve carrier for tracking batch")
+                    return
+                gateway = carrier.gateway
 
-        if i + TRACKER_BATCH_SIZE < len(trackers):
-            time.sleep(TRACKER_BATCH_DELAY)
-
-    logger.info(
-        "Carrier tracking batch complete",
-        carrier_id=trackers[0].carrier_id,
-        total_processed=len(trackers),
-    )
+            batch_num = offset // TRACKER_BATCH_SIZE + 1
+            _process_batch(gateway, batch, batch_num, total_batches)
+    finally:
+        logger.info(f"Finished carrier tracking {summary} rss_mib={_worker_rss()}")
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -252,19 +295,13 @@ def _group_key(
     )
 
 
-def _split_by_connection(
-    trackers: typing.List[models.Tracking],
-) -> typing.List[typing.List[models.Tracking]]:
-    """Split trackers into one list per connection and owner, keeping their order."""
-    groups: typing.Dict[
-        typing.Tuple[str, str, str, str], typing.List[models.Tracking]
-    ] = {}
-
-    for tracker in trackers:
-        key = _group_key(tracker.carrier, tracker.created_by_id)
-        groups.setdefault(key, []).append(tracker)
-
-    return list(groups.values())
+def _group_tracker_ids(qs):
+    """Keep IDs only, without caching the carrier snapshots or joined models."""
+    groups = {}
+    rows = qs.values_list("id", "carrier", "created_by_id")
+    for tracker_id, snapshot, owner_id in rows.iterator(chunk_size=500):
+        groups.setdefault(_group_key(snapshot, owner_id), []).append(tracker_id)
+    return groups
 
 
 def _process_batch(
@@ -275,6 +312,11 @@ def _process_batch(
 ):
     """Fetch + save a single batch of up to 10 trackers."""
     try:
+        # Keep the gateway and its auth cache. The SDK writes through settings
+        # and persistence reads the gateway, so both must use the same new tracer.
+        gateway.tracer = gateway.settings.tracer = lib.Tracer(
+            telemetry=gateway.tracer.telemetry
+        )
         tracking_numbers = [t.tracking_number for t in batch]
         options: dict = functools.reduce(
             lambda acc, t: {**acc, **(t.options or {})}, batch, {}
