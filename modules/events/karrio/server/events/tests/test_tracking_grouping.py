@@ -2,12 +2,18 @@ import datetime
 from unittest.mock import patch, MagicMock
 
 from django.contrib.auth import get_user_model
+from django.db import connection
+from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 
 import karrio.server.providers.models as providers
+from karrio.core.models import TrackingDetails
 from karrio.server.core.tests import APITestCase
 from karrio.server.core.utils import create_carrier_snapshot
+from karrio.server.events.task_definitions import base
 from karrio.server.events.task_definitions.base import tracking
 from karrio.server.manager import models
+from karrio.server.tracing.models import TracingRecord
 
 STALE = datetime.timedelta(seconds=0.1)
 SHARED_LABEL = "shared-label"
@@ -419,3 +425,203 @@ class TestTrackerPollingGroups(APITestCase):
             for c in dispatch.call_args_list
         ]
         self.assertEqual(labels, ["alpha", "zeta"])
+
+    @override_settings(PERSIST_SDK_TRACING=True)
+    def test_batch_queries_omit_shipment_documents_and_write_each_trace_once(self):
+        conn = self._own(self.user_a, "AAAAAA")
+        ids = [
+            self._tracker(self.user_a, conn, f"1ZBATCH{i:04d}").id
+            for i in range(21)
+        ]
+        shipment = models.Shipment.objects.create(
+            created_by=self.user_a,
+            test_mode=True,
+            status="in_transit",
+            label="test label",
+            invoice="test invoice",
+        )
+        models.Tracking.objects.filter(pk=ids[0]).update(shipment=shipment)
+        gateways = []
+
+        def _from(gateway):
+            gateways.append(gateway)
+            gateway.settings.tracer.trace({"batch": len(gateways)}, "response")
+            delivered = TrackingDetails(
+                carrier_id=SHARED_LABEL,
+                carrier_name="ups",
+                tracking_number="1ZBATCH0000",
+                delivered=True,
+                events=[],
+                status="delivered",
+            )
+            numbers = fetch.call_args.args[0].tracking_numbers
+            details = [delivered] if delivered.tracking_number in numbers else []
+            return MagicMock(parse=MagicMock(return_value=(details, [])))
+
+        with (
+            patch.object(tracking.karrio.Tracking, "fetch") as fetch,
+            patch.object(tracking.time, "sleep"),
+            CaptureQueriesContext(connection) as queries,
+        ):
+            fetch.return_value.from_.side_effect = _from
+            tracking.process_carrier_trackers(tracker_ids=ids)
+
+        sql = [q["sql"].replace('`', '"') for q in queries]
+        reads = [query for query in sql if 'JOIN "shipments"' in query]
+        self.assertEqual(len(reads), 3)
+        self.assertEqual([sum(pk in query for pk in ids) for query in reads], [10, 10, 1])
+        for query in reads:
+            self.assertIn('"shipments"."status"', query)
+            self.assertNotIn('"shipments"."label"', query)
+            self.assertNotIn('"shipments"."invoice"', query)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, "delivered")
+        self.assertEqual(len({id(g) for g in gateways}), 1)
+        records = TracingRecord.objects.filter(created_by=self.user_a, key="response")
+        self.assertEqual(sorted(r.record["batch"] for r in records), [1, 2, 3])
+
+    def test_failed_batch_does_not_leak_traces_into_next_batch(self):
+        conn = self._own(self.user_a, "AAAAAA")
+        ids = [self._tracker(self.user_a, conn, f"1ZFAIL{i:04d}").id for i in range(11)]
+
+        def _from(gateway):
+            gateway.settings.tracer.trace({"batch": fetch.call_count}, "response")
+            if fetch.call_count == 1:
+                raise ValueError("Invalid carrier response")
+            return MagicMock(parse=MagicMock(return_value=([], [])))
+
+        with (
+            patch.object(tracking.karrio.Tracking, "fetch") as fetch,
+            patch.object(tracking.time, "sleep"),
+            patch.object(tracking.tracing, "bulk_save_tracing_records") as save,
+        ):
+            fetch.return_value.from_.side_effect = _from
+            tracking.process_carrier_trackers(tracker_ids=ids)
+
+        self.assertEqual(
+            [[r.data["batch"] for r in call.args[0].records] for call in save.call_args_list],
+            [[1], [2]],
+        )
+
+    def test_only_scheduled_polls_skip_an_active_group(self):
+        conn = self._own(self.user_a, "AAAAAA")
+        tracker = self._tracker(self.user_a, conn, "1ZLOCKED")
+        with (
+            patch.object(tracking, "HUEY") as huey,
+            patch.object(tracking, "_process_batch") as process,
+        ):
+            huey.storage = MagicMock(spec=tracking.RedisStorage, conn=MagicMock())
+            lease = huey.storage.conn.lock.return_value
+            lease.acquire.return_value = False
+            with patch.object(
+                base, "process_carrier_tracking_batch",
+                side_effect=base.process_carrier_tracking_batch.call_local,
+            ):
+                tracking.update_trackers(
+                    tracker_ids=[tracker.id], schema="tenant_a", scheduled=True
+                )
+            lock_key = huey.storage.conn.lock.call_args.args[0]
+            self.assertIn("tenant_a", lock_key)
+            process.assert_not_called()
+            lease.release.assert_not_called()
+
+            tracking.process_carrier_trackers([tracker.id])
+            process.assert_called_once()
+
+    def test_scheduled_poll_renews_lease_and_releases_on_error(self):
+        conn = self._own(self.user_a, "AAAAAA")
+        ids = [self._tracker(self.user_a, conn, f"1ZLOCK{i:04d}").id for i in range(11)]
+        with (
+            patch.object(tracking, "HUEY") as huey,
+            patch.object(tracking.time, "sleep"),
+            patch.object(tracking, "_process_batch", side_effect=[None, RuntimeError]),
+        ):
+            huey.storage = MagicMock(spec=tracking.RedisStorage, conn=MagicMock())
+            lease = huey.storage.conn.lock.return_value
+            with self.assertRaises(RuntimeError):
+                tracking.process_carrier_trackers(ids, scheduled=True)
+            lease.reacquire.assert_called_once()
+            lease.release.assert_called_once()
+
+    def test_expired_lease_resumes_only_when_the_group_is_still_free(self):
+        from redis.exceptions import LockNotOwnedError
+
+        conn = self._own(self.user_a, "AAAAAA")
+        ids = [self._tracker(self.user_a, conn, f"1ZTTL{i:04d}").id for i in range(11)]
+        for available, expected_batches in ((True, 2), (False, 1)):
+            with (
+                self.subTest(available=available),
+                patch.object(tracking, "HUEY") as huey,
+                patch.object(tracking.time, "sleep"),
+                patch.object(tracking, "_process_batch") as process,
+            ):
+                huey.storage = MagicMock(spec=tracking.RedisStorage, conn=MagicMock())
+                lease = huey.storage.conn.lock.return_value
+                lease.acquire.side_effect = [True, available]
+                lease.reacquire.side_effect = LockNotOwnedError("expired")
+
+                tracking.process_carrier_trackers(ids, scheduled=True)
+
+                self.assertEqual(process.call_count, expected_batches)
+                self.assertEqual(lease.acquire.call_count, 2)
+
+    def test_next_scheduled_sweep_includes_changes_from_the_previous_sweep(self):
+        conn = self._own(self.user_a, "AAAAAA")
+        changed = self._tracker(self.user_a, conn, "1ZPREVIOUS")
+        recent = self._tracker(self.user_a, conn, "1ZRECENT")
+        now = datetime.datetime.now(datetime.UTC)
+        interval = datetime.timedelta(seconds=tracking.DEFAULT_TRACKERS_UPDATE_INTERVAL)
+        models.Tracking.objects.filter(pk=changed.pk).update(
+            updated_at=now - interval + interval / 10
+        )
+        models.Tracking.objects.filter(pk=recent.pk).update(updated_at=now - interval / 10)
+
+        with (
+            patch.object(tracking, "HUEY") as huey,
+            patch.object(base, "process_carrier_tracking_batch") as dispatch,
+        ):
+            huey.storage = MagicMock(spec=tracking.RedisStorage, conn=MagicMock())
+            lease = huey.storage.conn.lock.return_value
+            lease.acquire.side_effect = [False, True]
+            base.background_trackers_update.call_local()
+            dispatch.assert_not_called()
+            base.background_trackers_update.call_local()
+            dispatch.assert_called_once_with(
+                tracker_ids=[changed.id], schema=None, scheduled=True
+            )
+            lease.release.assert_called_once()
+
+            dispatch.reset_mock()
+            tracking.update_trackers(delta=interval)
+            dispatch.assert_not_called()
+
+    def test_fallback_reloads_shipment_after_bulk_rollback(self):
+        conn = self._own(self.user_a, "AAAAAA")
+        tracker = self._tracker(self.user_a, conn, "1ZRETRY")
+        shipment = models.Shipment.objects.create(
+            created_by=self.user_a, test_mode=True, status="in_transit"
+        )
+        models.Tracking.objects.filter(pk=tracker.id).update(shipment=shipment)
+        delivered = TrackingDetails(
+            carrier_id=SHARED_LABEL,
+            carrier_name="ups",
+            tracking_number=tracker.tracking_number,
+            delivered=True,
+            events=[],
+            status="delivered",
+        )
+
+        with (
+            patch.object(tracking.karrio.Tracking, "fetch") as fetch,
+            patch.object(
+                models.Shipment.objects, "bulk_update", side_effect=RuntimeError
+            ) as bulk_update,
+        ):
+            fetch.return_value.from_.return_value.parse.return_value = ([delivered], [])
+            tracking.process_carrier_trackers([tracker.id])
+
+        bulk_update.assert_called_once()
+        tracker.refresh_from_db()
+        shipment.refresh_from_db()
+        self.assertEqual(tracker.status, "delivered")
+        self.assertEqual(shipment.status, "delivered")
