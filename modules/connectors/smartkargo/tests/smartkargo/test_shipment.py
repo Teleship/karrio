@@ -64,13 +64,38 @@ class TestSmartKargoShipment(unittest.TestCase):
                 ],
             )
 
+    def test_return_company_uses_person_name_and_omits_tax_id(self):
+        payload = models.ShipmentRequest(
+            **ShipmentPayload,
+            return_address={**ReturnAddress, "federal_tax_id": "US000000000"},
+        )
+        request = gateway.mapper.create_shipment_request(payload)
+        participants = lib.to_dict(request.serialize())[0]["packages"][0]["participants"]
+        self.assertDictEqual(
+            participants[2],
+            {
+                "type": "ReturnCompany",
+                "name": "Jane Doe",
+                "street": "123 Example Road",
+                "city": "Example City",
+                "postCode": "90001",
+                "countryId": "US",
+            },
+        )
+
     def test_return_company_falls_back_for_foreign_or_incomplete_address(self):
-        for address in (
-            {**ShipmentPayload["recipient"], "country_code": "CA"},
-            {**ShipmentPayload["recipient"], "country_code": "US", "city": " "},
+        for field, value in (
+            ("country_code", "CA"),
+            ("country_code", None),
+            ("person_name", None),
+            ("postal_code", None),
+            ("address_line1", None),
+            ("city", " "),
         ):
-            with self.subTest(address=address):
-                payload = models.ShipmentRequest(**ShipmentPayload, return_address=address)
+            with self.subTest(field=field, value=value):
+                payload = models.ShipmentRequest(
+                    **ShipmentPayload, return_address={**ReturnAddress, field: value}
+                )
                 request = gateway.mapper.create_shipment_request(payload)
                 self.assertEqual(lib.to_dict(request.serialize()), ShipmentRequestData)
 
@@ -456,6 +481,15 @@ CpscCertificateFields = {
 }
 FdaMetadata = {"fda_code": "16ABC01", "mid": "CNABCMAN123SHA"}
 FdaFields = {"fdaCode": "16ABC01", "mid": "CNABCMAN123SHA"}
+
+
+ReturnAddress = {
+    "person_name": "Jane Doe",
+    "address_line1": "123 Example Road",
+    "city": "Example City",
+    "postal_code": "90001",
+    "country_code": "US",
+}
 
 
 ShipmentPayload = {
