@@ -19,8 +19,18 @@
       "cpu": {{ must_env `TASK_CPU` }},
       "memory": {{ must_env `TASK_MEMORY` }},
       "essential": true,
-      "entryPoint": ["/karrio/venv/bin/dumb-init", "--rewrite", "15:2", "--"],
-      "command": ["karrio", "run_huey", "-w", "2"],
+      "entryPoint": [
+        "/karrio/venv/bin/dumb-init",
+        "--rewrite",
+        "15:2",
+        "--"
+      ],
+      "command": [
+        "karrio",
+        "run_huey",
+        "-w",
+        "3"
+      ],
       "stopTimeout": 120,
       "environment": [
         {

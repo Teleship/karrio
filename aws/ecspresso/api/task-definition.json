@@ -94,6 +94,10 @@
         {
           "name": "USE_HTTPS",
           "value": "true"
+        },
+        {
+          "name": "GUNICORN_CMD_ARGS",
+          "value": "--max-requests 10000 --max-requests-jitter 1000"
         }
       ],
       "secrets": [
