@@ -124,13 +124,38 @@ def _extract_details(
     )
 
 
+def _participant(
+    role: str,
+    address: models.Address,
+    *,
+    primary_id: typing.Optional[str] = None,
+    additional_id: typing.Optional[str] = None,
+    account: typing.Optional[str] = None,
+) -> smartkargo_req.ParticipantType:
+    contact = lib.to_address(address)
+    return smartkargo_req.ParticipantType(
+        type=role,
+        primaryId=lib.text(primary_id, max=36),
+        additionalId=lib.text(additional_id, max=36),
+        account=lib.text(account, max=120),
+        name=lib.text(contact.company_name or contact.person_name, max=120),
+        postCode=lib.text(contact.postal_code, max=15),
+        street=lib.text(contact.street, max=250),
+        street2=lib.text(contact.address_line2, max=250),
+        city=lib.text(contact.city, max=60),
+        state=lib.text(contact.state_code, max=60),
+        countryId=contact.country_code,
+        phoneNumber=lib.text(contact.phone_number, max=25),
+        email=lib.text(contact.email, max=120),
+        taxId=lib.text(contact.tax_id, max=50) if role != "ReturnCompany" else None,
+    )
+
+
 def shipment_request(
     payload: models.ShipmentRequest,
     settings: provider_utils.Settings,
 ) -> lib.Serializable:
     """Create a shipment request for SmartKargo booking API."""
-    shipper = lib.to_address(payload.shipper)
-    recipient = lib.to_address(payload.recipient)
     packages = lib.to_packages(payload.parcels, required=["weight"])
     service = provider_units.ShippingService.map(payload.service).value_or_key
     options = lib.to_shipping_options(
@@ -175,6 +200,24 @@ def shipment_request(
         or lib.to_next_business_datetime(datetime.datetime.now())
     )
 
+    participants = [
+        _participant(
+            "Shipper",
+            payload.shipper,
+            primary_id=primary_id,
+            additional_id=additional_id,
+            account=settings.account_number,
+        ),
+        _participant("Consignee", payload.recipient),
+    ]
+
+    # SmartKargo uses the address on file unless a complete US address is supplied.
+    if payload.return_address and payload.return_address.country_code == "US":
+        company = _participant("ReturnCompany", payload.return_address)
+        required = (company.name, company.postCode, company.street, company.city)
+        if all(value and value.strip() for value in required):
+            participants.append(company)
+
     # Build one request per package (SmartKargo API only accepts one package per booking)
     request = [
         smartkargo_req.RateRequestType(
@@ -217,40 +260,7 @@ def shipment_request(
                             grossWeight=package.weight.value,
                         )
                     ],
-                    participants=[
-                        smartkargo_req.ParticipantType(
-                            type="Shipper",
-                            primaryId=lib.text(primary_id, max=36),
-                            additionalId=lib.text(additional_id, max=36),
-                            account=lib.text(settings.account_number, max=120),
-                            name=lib.text(shipper.company_name or shipper.person_name, max=120),
-                            postCode=lib.text(shipper.postal_code, max=15),
-                            street=lib.text(shipper.street, max=250),
-                            street2=lib.text(shipper.address_line2, max=250),
-                            city=lib.text(shipper.city, max=60),
-                            state=lib.text(shipper.state_code, max=60),
-                            countryId=shipper.country_code,
-                            phoneNumber=lib.text(shipper.phone_number, max=25),
-                            email=lib.text(shipper.email, max=120),
-                            taxId=lib.text(shipper.tax_id, max=50),
-                        ),
-                        smartkargo_req.ParticipantType(
-                            type="Consignee",
-                            primaryId=None,
-                            additionalId=None,
-                            account=None,
-                            name=lib.text(recipient.company_name or recipient.person_name, max=120),
-                            postCode=lib.text(recipient.postal_code, max=15),
-                            street=lib.text(recipient.street, max=250),
-                            street2=lib.text(recipient.address_line2, max=250),
-                            city=lib.text(recipient.city, max=60),
-                            state=lib.text(recipient.state_code, max=60),
-                            countryId=recipient.country_code,
-                            phoneNumber=lib.text(recipient.phone_number, max=25),
-                            email=lib.text(recipient.email, max=120),
-                            taxId=lib.text(recipient.tax_id, max=50),
-                        ),
-                    ],
+                    participants=participants,
                     customItems=(
                         [
                             smartkargo_req.CustomItemType(

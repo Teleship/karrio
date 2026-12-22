@@ -23,6 +23,57 @@ class TestSmartKargoShipment(unittest.TestCase):
         request = gateway.mapper.create_shipment_request(self.ShipmentRequest)
         self.assertEqual(lib.to_dict(request.serialize()), ShipmentRequestData)
 
+    def test_return_company_on_each_booking(self):
+        payload = models.ShipmentRequest(
+            **{
+                **ShipmentPayload,
+                "parcels": ShipmentPayload["parcels"] * 2,
+                "return_address": {
+                    "company_name": "Example Returns",
+                    "address_line1": "123 Example Road",
+                    "address_line2": "Unit 2",
+                    "city": "Example City",
+                    "state_code": "CA",
+                    "postal_code": "90001",
+                    "country_code": "US",
+                    "phone_number": "+1-555-010-0123",
+                    "email": "returns@example.com",
+                },
+            }
+        )
+        request = gateway.mapper.create_shipment_request(payload)
+        bookings = lib.to_dict(request.serialize())
+        self.assertEqual(len(bookings), 2)
+        for booking in bookings:
+            self.assertListEqual(
+                booking["packages"][0]["participants"],
+                [
+                    *ShipmentRequestData[0]["packages"][0]["participants"],
+                    {
+                        "type": "ReturnCompany",
+                        "name": "Example Returns",
+                        "street": "123 Example Road",
+                        "street2": "Unit 2",
+                        "city": "Example City",
+                        "state": "CA",
+                        "postCode": "90001",
+                        "countryId": "US",
+                        "phoneNumber": "+1-555-010-0123",
+                        "email": "returns@example.com",
+                    },
+                ],
+            )
+
+    def test_return_company_falls_back_for_foreign_or_incomplete_address(self):
+        for address in (
+            {**ShipmentPayload["recipient"], "country_code": "CA"},
+            {**ShipmentPayload["recipient"], "country_code": "US", "city": " "},
+        ):
+            with self.subTest(address=address):
+                payload = models.ShipmentRequest(**ShipmentPayload, return_address=address)
+                request = gateway.mapper.create_shipment_request(payload)
+                self.assertEqual(lib.to_dict(request.serialize()), ShipmentRequestData)
+
     def test_create_shipment(self):
         with patch("karrio.mappers.smartkargo.proxy.lib.request") as mock:
             mock.side_effect = [ShipmentResponse, LabelResponse]
