@@ -155,12 +155,18 @@ class TestLandmarkGlobalShipment(unittest.TestCase):
             mock.return_value = "<a></a>"
 
             karrio.Shipment.create(self.ShipmentRequest).from_(import_gateway)
-            self.assertTrue(mock.call_args[1]["url"].endswith("/Import.php"))
+            self.assertEqual(
+                mock.call_args[1]["url"],
+                f"{import_gateway.settings.server_url}/Import.php",
+            )
 
             karrio.Shipment.create(
                 models.ShipmentRequest(**RETURN_SHIPMENT_REQUEST_PAYLOAD)
             ).from_(import_gateway)
-            self.assertTrue(mock.call_args[1]["url"].endswith("/Ship.php"))
+            self.assertEqual(
+                mock.call_args[1]["url"],
+                f"{import_gateway.settings.server_url}/Ship.php",
+            )
             self.assertEqual(mock.call_args[1]["data"], RETURN_SHIPMENT_REQUEST_XML)
 
     def test_create_shipment_with_product_identifiers_request(self):
