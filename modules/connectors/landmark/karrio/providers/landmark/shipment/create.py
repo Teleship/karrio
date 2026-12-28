@@ -374,7 +374,16 @@ def shipment_request(
                 if payload.customs
                 else None
             ),
-            ReturnInformation=None,
+            # Landmark treats ShipTo as the sender on returns: do not swap addresses.
+            ReturnInformation=lib.identity(
+                ship_req.ReturnInformationType(
+                    OutboundShipment=ship_req.OutboundShipmentType(
+                        TrackingNumber=options.landmark_return_tracking_number.state,
+                    )
+                )
+                if options.landmark_return_tracking_number.state
+                else None
+            ),
             FulfillmentAddress=ship_req.FulfillmentAddressType(
                 Name=shipper.company_name or shipper.person_name or "",
                 Attention=shipper.person_name,

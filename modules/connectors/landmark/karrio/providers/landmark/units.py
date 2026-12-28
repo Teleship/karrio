@@ -118,6 +118,7 @@ class ShippingOption(lib.Enum):
     landmark_freight_pro_number = lib.OptionEnum("FreightProNumber", str)
     landmark_freight_piece_unit = lib.OptionEnum("FreightPieceUnit", str)
     landmark_return_address_code = lib.OptionEnum("ReturnAddressCode", str, meta=dict(category="RETURN"))
+    landmark_return_tracking_number = lib.OptionEnum("ReturnTrackingNumber", str, meta=dict(category="RETURN"))
 
     """ unified option type mapping """
     insurance = landmark_shipment_insurance_freight

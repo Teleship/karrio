@@ -129,6 +129,40 @@ class TestLandmarkGlobalShipment(unittest.TestCase):
         self.assertNotIn("<ReturnAddress>", xml_str)
         self.assertIn("<Address1>456 Return Ave</Address1>", xml_str)
 
+    def test_create_return_label_request(self):
+        """The return links to the outbound LTN; the customer stays in ShipTo."""
+        request = gateway.mapper.create_shipment_request(
+            models.ShipmentRequest(**RETURN_SHIPMENT_REQUEST_PAYLOAD)
+        )
+
+        self.assertEqual(request.serialize(), RETURN_SHIPMENT_REQUEST_XML)
+
+    def test_create_return_label_overrides_import_request_default(self):
+        """landmark_import_request=False wins over import_request_by_default."""
+        import_gateway = karrio.gateway["landmark"].create(
+            dict(
+                username="test_username",
+                password="test_password",
+                client_id="2437",
+                account_number="TEST123",
+                region="Landmark CMH",
+                test_mode=True,
+                config={"import_request_by_default": True},
+            )
+        )
+
+        with patch("karrio.mappers.landmark.proxy.lib.request") as mock:
+            mock.return_value = "<a></a>"
+
+            karrio.Shipment.create(self.ShipmentRequest).from_(import_gateway)
+            self.assertTrue(mock.call_args[1]["url"].endswith("/Import.php"))
+
+            karrio.Shipment.create(
+                models.ShipmentRequest(**RETURN_SHIPMENT_REQUEST_PAYLOAD)
+            ).from_(import_gateway)
+            self.assertTrue(mock.call_args[1]["url"].endswith("/Ship.php"))
+            self.assertEqual(mock.call_args[1]["data"], RETURN_SHIPMENT_REQUEST_XML)
+
     def test_create_shipment_with_product_identifiers_request(self):
         """Only items with a MerchantProductID or ManufacturerProductID get a
         ProductIdentifiers block; a StandardizedProductID alone does not open one."""
@@ -516,6 +550,46 @@ SHIPMENT_REQUEST_XML = """<ShipRequest>
     </Items>
 </ShipRequest>
 """
+
+RETURN_SHIPMENT_REQUEST_PAYLOAD = {
+    **SHIPMENT_REQUEST_PAYLOAD,
+    "return_address": {
+        "address_line1": "456 Return Ave",
+        "city": "Chicago",
+        "postal_code": "60601",
+        "country_code": "US",
+        "state_code": "IL",
+        "person_name": "Returns Dept",
+        "company_name": "Acme Returns",
+    },
+    "options": {
+        "landmark_import_request": False,
+        "landmark_return_tracking_number": "LTN123456789N1",
+    },
+}
+
+# The outbound request plus the two return sections, nothing else.
+RETURN_SHIPMENT_REQUEST_XML = SHIPMENT_REQUEST_XML.replace(
+    "    <FulfillmentAddress>",
+    """    <ReturnInformation>
+        <OutboundShipment>
+            <TrackingNumber>LTN123456789N1</TrackingNumber>
+        </OutboundShipment>
+    </ReturnInformation>
+    <FulfillmentAddress>""",
+).replace(
+    "    </FulfillmentAddress>",
+    """    </FulfillmentAddress>
+    <SendReturnToAddress>
+        <Name>Acme Returns</Name>
+        <Attention>Returns Dept</Attention>
+        <Address1>456 Return Ave</Address1>
+        <City>Chicago</City>
+        <State>IL</State>
+        <PostalCode>60601</PostalCode>
+        <Country>US</Country>
+    </SendReturnToAddress>""",
+)
 
 SHIPMENT_CANCEL_REQUEST_XML = """<CancelRequest>
     <Login>
